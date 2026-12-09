@@ -23,8 +23,9 @@ The editor creates a Windows memory mapping named `Local\OpenWebcam.Frame.v1` of
 | 4 | int32 | Width in pixels, 1–1920 |
 | 8 | int32 | Height in pixels, 1–1080 |
 | 12 | int32 | Row stride in bytes, exactly four times the width |
-| 16 | int64 | Windows uptime in milliseconds (`GetTickCount64` or `.NET Environment.TickCount64`) |
-| 24–63 | bytes | Reserved |
+| 16 | int64 | Windows uptime in milliseconds (`GetTickCount64`) |
+| 24 | uint64 | Frame sequence, incremented from the previous mapped value for each published frame. Zero denotes an older writer that identifies frames by timestamp. |
+| 32–63 | bytes | Reserved |
 
 Starting at offset 64, the payload is tightly packed, top-down BGRA32. A producer holds the mutex, clears the magic, writes the frame and its header, and publishes the magic before unlocking. Clear the magic under the mutex on stop. The filter outputs black while the editor is idle or the last frame is more than 1,200 milliseconds old.
 

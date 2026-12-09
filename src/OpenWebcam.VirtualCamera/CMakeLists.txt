@@ -1,8 +1,19 @@
 cmake_minimum_required(VERSION 3.24)
 project(OpenWebcamVirtualCamera LANGUAGES CXX)
 
-if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     message(FATAL_ERROR "Build the filter with MSVC for Windows x64.")
+endif()
+
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles([=[
+    #if !defined(_M_X64) || defined(_M_ARM64EC)
+    #error The compiler must target Windows x64.
+    #endif
+    int main() { return 0; }
+]=] OPENWEBCAM_TARGETS_X64)
+if(NOT OPENWEBCAM_TARGETS_X64)
+    message(FATAL_ERROR "Build the filter with MSVC targeting Windows x64.")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)

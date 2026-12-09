@@ -55,6 +55,11 @@ pub(super) struct Layout {
 
 impl Layout {
     pub(super) fn decode(self, sample: &[u8], output: &mut Vec<u8>) -> Option<()> {
+        // For uncompressed frames, the declared image size includes any row padding.
+        // For MJPEG the driver's image size is an upper bound on variable-length samples.
+        if self.layout != PixelFormat::Mjpeg && sample.len() < self.image_bytes {
+            return None;
+        }
         let width = self.width as usize;
         let height = self.height as usize;
         output.resize(width * height * 4, 0);
@@ -68,8 +73,8 @@ impl Layout {
         }
     }
 
-    fn stride(self, minimum: usize, rows: usize, available: usize) -> usize {
-        if self.image_bytes <= available && self.image_bytes.is_multiple_of(rows) {
+    fn stride(self, minimum: usize, rows: usize) -> usize {
+        if self.image_bytes.is_multiple_of(rows) {
             (self.image_bytes / rows).max(minimum)
         } else {
             minimum
@@ -80,7 +85,7 @@ impl Layout {
         let width = self.width as usize;
         let height = self.height as usize;
         let row_bytes = width * channels;
-        let stride = self.stride(row_bytes.next_multiple_of(4), height, sample.len());
+        let stride = self.stride(row_bytes.next_multiple_of(4), height);
         let sample = sample.get(..stride * height)?;
         for (row, destination) in output.chunks_exact_mut(width * 4).enumerate() {
             let source_row = if self.bottom_up {
@@ -106,7 +111,7 @@ impl Layout {
             return None;
         }
         let rows = height + height / 2;
-        let stride = self.stride(width, rows, sample.len());
+        let stride = self.stride(width, rows);
         let (luma, chroma) = sample.get(..stride * rows)?.split_at(height * stride);
         let matrix = YuvMatrix::for_height(self.height);
         for (row, destination) in output.chunks_exact_mut(width * 4).enumerate() {
@@ -131,7 +136,7 @@ impl Layout {
         if width & 1 != 0 {
             return None;
         }
-        let stride = self.stride(width * 2, height, sample.len());
+        let stride = self.stride(width * 2, height);
         let sample = sample.get(..stride * height)?;
         let matrix = YuvMatrix::for_height(self.height);
         let (y, uv) = if uyvy { (1, 0) } else { (0, 1) };
@@ -242,6 +247,36 @@ mod tests {
         assert_eq!(&output[..4], &[0, 0, 255, 255]);
         assert_eq!(&output[8..12], &[255, 0, 0, 255]);
         assert!(camera.decode(&rows[..14], &mut output).is_none());
+    }
+
+    #[test]
+    fn rejects_short_uncompressed_samples_even_if_unpadded_rows_would_fit() {
+        let camera = Layout {
+            bottom_up: true,
+            image_bytes: 24,
+            ..layout(PixelFormat::Bgr24)
+        };
+        let mut output = Vec::new();
+        assert!(camera.decode(&[0; 16], &mut output).is_none());
+        assert!(camera.decode(&[0; 24], &mut output).is_some());
+    }
+
+    #[test]
+    fn accepts_variable_length_jpeg_under_the_declared_maximum() {
+        use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+
+        let camera = Layout {
+            image_bytes: 4096,
+            ..layout(PixelFormat::Mjpeg)
+        };
+        let mut encoded = Vec::new();
+        JpegEncoder::new(&mut encoded)
+            .encode(&[96; 12], 2, 2, ExtendedColorType::Rgb8)
+            .unwrap();
+        assert!(encoded.len() < camera.image_bytes);
+        let mut output = Vec::new();
+        assert!(camera.decode(&encoded, &mut output).is_some());
+        assert_eq!(output.len(), 16);
     }
 
     #[test]

@@ -21,9 +21,11 @@ struct FrameHeader {
     std::int32_t height;
     std::int32_t stride;
     ULONGLONG updatedAt;
+    std::uint64_t sequence;
 };
 
-static_assert(sizeof(FrameHeader) == 24 && offsetof(FrameHeader, updatedAt) == 16);
+static_assert(sizeof(FrameHeader) == 32 && offsetof(FrameHeader, updatedAt) == 16 &&
+              offsetof(FrameHeader, sequence) == 24);
 
 bool IsFresh(const FrameHeader& header, ULONGLONG now) {
     return header.magic == FrameMagic &&
@@ -55,6 +57,7 @@ void FrameReader::Close() noexcept {
     height_ = 0;
     retryAfter_ = 0;
     updatedAt_ = 0;
+    sequence_ = 0;
 }
 
 bool FrameReader::Connect() {
@@ -108,11 +111,13 @@ void FrameReader::Refresh() {
     FrameHeader header{};
     std::memcpy(&header, mappedBytes_, sizeof(header));
     if (IsFresh(header, GetTickCount64())) {
-        if (updatedAt_ != header.updatedAt || width_ != header.width || height_ != header.height) {
+        if (updatedAt_ != header.updatedAt || sequence_ != header.sequence ||
+            width_ != header.width || height_ != header.height) {
             std::memcpy(frame_.data(), mappedBytes_ + HeaderBytes,
                         static_cast<std::size_t>(header.stride) * header.height);
         }
         updatedAt_ = header.updatedAt;
+        sequence_ = header.sequence;
         width_ = header.width;
         height_ = header.height;
     } else {

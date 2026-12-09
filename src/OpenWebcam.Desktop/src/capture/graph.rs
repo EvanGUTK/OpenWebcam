@@ -15,13 +15,12 @@ use windows::{
             DirectShow::{
                 IAMStreamConfig, IAMVideoControl, IBaseFilter, ICaptureGraphBuilder2,
                 ICreateDevEnum, IFilterGraph2, IMediaControl, IPin, PINDIR_OUTPUT,
-                VIDEO_STREAM_CONFIG_CAPS,
             },
             MediaFoundation::{
                 AM_MEDIA_TYPE, CLSID_CaptureGraphBuilder2, CLSID_FilterGraph,
                 CLSID_SystemDeviceEnum, CLSID_VideoInputDeviceCategory,
-                FORMAT_VideoInfo as FORMAT_VIDEO_INFO, FORMAT_VideoInfo2 as FORMAT_VIDEO_INFO2,
-                MEDIATYPE_Video, PIN_CATEGORY_CAPTURE, VIDEOINFOHEADER, VIDEOINFOHEADER2,
+                FORMAT_VideoInfo as FORMAT_VIDEO_INFO, MEDIATYPE_Video, PIN_CATEGORY_CAPTURE,
+                VIDEOINFOHEADER,
             },
         },
         System::{
@@ -46,6 +45,7 @@ use crate::frame::Frame;
 
 const SAMPLE_GRABBER: GUID = GUID::from_u128(0xc1f400a0_3f08_11d3_9f0b_006008039e37);
 const NULL_RENDERER: GUID = GUID::from_u128(0xc1f400a4_3f08_11d3_9f0b_006008039e37);
+const OPENWEBCAM_FILTER_ID: &str = "{0209D96B-6D6B-416D-8433-05C14A7D85BC}";
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 const MAX_FRAME_SIDE: i32 = 4096;
 const MAX_CAPABILITIES: i32 = 4096;
@@ -233,6 +233,7 @@ impl Graph {
             let wanted = AM_MEDIA_TYPE {
                 majortype: MEDIATYPE_Video,
                 subtype,
+                formattype: FORMAT_VIDEO_INFO,
                 ..AM_MEDIA_TYPE::default()
             };
             context(
@@ -255,7 +256,7 @@ impl Graph {
                 grabber.get_connected_media_type(&mut connected.0).ok(),
                 "Read the connected video format",
             )?;
-            let actual = Format::read(&connected).ok_or_else(|| {
+            let actual = Format::read(&connected.0).ok_or_else(|| {
                 Error::new(E_FAIL, "The camera negotiated an unsupported frame format.")
             })?;
             let receiver: ISampleGrabberCB = Receiver {
@@ -337,10 +338,10 @@ impl Graph {
             if status.is_err() {
                 continue;
             }
-            let Some(format) = Format::read(&media) else {
+            let Some(format) = (unsafe { Format::read(&media.0) }) else {
                 continue;
             };
-            for interval in self.intervals(video_control.as_ref(), index, &format, &capabilities) {
+            for interval in self.intervals(video_control.as_ref(), index, &format) {
                 if visit(format.mode(index, interval), &mut media)? {
                     return Ok(());
                 }
@@ -349,13 +350,7 @@ impl Graph {
         Ok(())
     }
 
-    fn intervals(
-        &self,
-        video: Option<&IAMVideoControl>,
-        index: i32,
-        format: &Format,
-        capabilities: &[u8],
-    ) -> Vec<i64> {
+    fn intervals(&self, video: Option<&IAMVideoControl>, index: i32, format: &Format) -> Vec<i64> {
         let mut intervals = Vec::new();
         if format.interval > 0 {
             intervals.push(format.interval);
@@ -381,27 +376,7 @@ impl Graph {
                 co_free(raw);
             }
         }
-        if capabilities.len() == size_of::<VIDEO_STREAM_CONFIG_CAPS>() {
-            // The capability buffer came from a byte allocation and may be unaligned.
-            let caps = unsafe {
-                capabilities
-                    .as_ptr()
-                    .cast::<VIDEO_STREAM_CONFIG_CAPS>()
-                    .read_unaligned()
-            };
-            let range = caps.MinFrameInterval..=caps.MaxFrameInterval;
-            if caps.MinFrameInterval > 0 && !range.is_empty() {
-                intervals.extend([caps.MinFrameInterval, caps.MaxFrameInterval]);
-                intervals.extend(
-                    [15, 24, 25, 30, 50, 60, 90, 120]
-                        .into_iter()
-                        .filter_map(|fps| {
-                            let duration = (TICKS_PER_SECOND / f64::from(fps)).round() as i64;
-                            range.contains(&duration).then_some(duration)
-                        }),
-                );
-            }
-        }
+        // Frame interval ranges describe bounds, not a list of selectable rates.
         normalized_intervals(intervals)
     }
 }
@@ -426,37 +401,33 @@ struct Format {
 }
 
 impl Format {
-    fn read(media: &MediaType) -> Option<Self> {
-        let raw = &media.0;
-        if raw.majortype != MEDIATYPE_Video || raw.pbFormat.is_null() {
+    unsafe fn read(raw: &AM_MEDIA_TYPE) -> Option<Self> {
+        // The Sample Grabber accepts VideoInfo and rejects VideoInfo2 and negative heights.
+        if raw.majortype != MEDIATYPE_Video
+            || raw.formattype != FORMAT_VIDEO_INFO
+            || raw.pbFormat.is_null()
+            || (raw.cbFormat as usize) < size_of::<VIDEOINFOHEADER>()
+        {
             return None;
         }
         let layout = PixelFormat::from_guid(raw.subtype)?;
-        let (bitmap, interval) = match raw.formattype {
-            FORMAT_VIDEO_INFO if raw.cbFormat as usize >= size_of::<VIDEOINFOHEADER>() => {
-                let header = unsafe { raw.pbFormat.cast::<VIDEOINFOHEADER>().read_unaligned() };
-                (header.bmiHeader, header.AvgTimePerFrame)
-            }
-            FORMAT_VIDEO_INFO2 if raw.cbFormat as usize >= size_of::<VIDEOINFOHEADER2>() => {
-                let header = unsafe { raw.pbFormat.cast::<VIDEOINFOHEADER2>().read_unaligned() };
-                (header.bmiHeader, header.AvgTimePerFrame)
-            }
-            _ => return None,
-        };
+        // Callers keep the matching format buffer alive while inspecting its header.
+        let header = unsafe { raw.pbFormat.cast::<VIDEOINFOHEADER>().read_unaligned() };
+        let bitmap = header.bmiHeader;
         if !(1..=MAX_FRAME_SIDE).contains(&bitmap.biWidth)
-            || !(1..=MAX_FRAME_SIDE as u32).contains(&bitmap.biHeight.unsigned_abs())
+            || !(1..=MAX_FRAME_SIDE).contains(&bitmap.biHeight)
         {
             return None;
         }
         Some(Self {
             layout: Layout {
                 width: bitmap.biWidth as u32,
-                height: bitmap.biHeight.unsigned_abs(),
-                bottom_up: bitmap.biHeight > 0,
+                height: bitmap.biHeight as u32,
+                bottom_up: true,
                 image_bytes: bitmap.biSizeImage as usize,
                 layout,
             },
-            interval,
+            interval: header.AvgTimePerFrame,
         })
     }
 
@@ -491,7 +462,6 @@ impl MediaType {
     }
 
     fn set_interval(&mut self, interval: i64) {
-        // The two video header versions share the AvgTimePerFrame offset.
         let offset = std::mem::offset_of!(VIDEOINFOHEADER, AvgTimePerFrame);
         if !self.0.pbFormat.is_null() && self.0.cbFormat as usize >= offset + size_of::<i64>() {
             unsafe {
@@ -541,9 +511,7 @@ fn enumerate() -> Result<Vec<(IMoniker, Device)>> {
             let mut slot = [None];
             values.Next(&mut slot, None).ok()?;
             let [Some(moniker)] = slot else { break };
-            if let Some(device) = device_properties(&moniker, &bind)
-                && !device.name.eq_ignore_ascii_case("OpenWebcam")
-            {
+            if let Some(device) = device_properties(&moniker, &bind) {
                 devices.push((moniker, device));
             }
         }
@@ -557,6 +525,9 @@ fn device_properties(moniker: &IMoniker, bind: &IBindCtx) -> Option<Device> {
         let id = raw.to_string().ok();
         co_free(raw.0);
         let id = id.filter(|name| !name.is_empty())?;
+        if is_own_filter(&id) {
+            return None;
+        }
         let bag: IPropertyBag = moniker.BindToStorage(bind, None::<&IMoniker>).ok()?;
         let mut value = VARIANT::default();
         let name = bag
@@ -577,4 +548,71 @@ unsafe fn co_free<T>(value: *mut T) {
 
 fn context<T>(result: Result<T>, operation: &str) -> Result<T> {
     result.map_err(|error| Error::new(error.code(), format!("{operation}: {}", error.message())))
+}
+
+fn is_own_filter(moniker: &str) -> bool {
+    const SOFTWARE_MONIKER: &str = "@device:sw:";
+    // Software device monikers identify the registered COM class after the category.
+    moniker.rsplit_once('\\').is_some_and(|(category, class)| {
+        category
+            .get(..SOFTWARE_MONIKER.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SOFTWARE_MONIKER))
+            && class.eq_ignore_ascii_case(OPENWEBCAM_FILTER_ID)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Media::MediaFoundation::{
+        FORMAT_VideoInfo2, MEDIASUBTYPE_YUY2, VIDEOINFOHEADER2,
+    };
+
+    use super::*;
+
+    #[test]
+    fn excludes_registered_filter_by_identity() {
+        assert!(is_own_filter(
+            "@device:sw:{860BB310-5D01-11D0-BD3B-00A0C911CE86}\\{0209d96b-6d6b-416d-8433-05c14a7d85bc}"
+        ));
+        assert!(!is_own_filter(
+            "@device:sw:{860BB310-5D01-11D0-BD3B-00A0C911CE86}\\{05E6F0DC-FB79-51D0-B740-43539365DC5C}"
+        ));
+        assert!(!is_own_filter("OpenWebcam"));
+    }
+
+    #[test]
+    fn rejects_modes_sample_grabber_cannot_accept() {
+        let mut header = VIDEOINFOHEADER2::default();
+        header.bmiHeader.biWidth = 1920;
+        header.bmiHeader.biHeight = 1080;
+        let video2 = AM_MEDIA_TYPE {
+            majortype: MEDIATYPE_Video,
+            subtype: MEDIASUBTYPE_YUY2,
+            formattype: FORMAT_VideoInfo2,
+            cbFormat: size_of::<VIDEOINFOHEADER2>() as u32,
+            pbFormat: ptr::from_mut(&mut header).cast(),
+            ..AM_MEDIA_TYPE::default()
+        };
+        assert!(unsafe { Format::read(&video2) }.is_none());
+
+        let mut header = VIDEOINFOHEADER::default();
+        header.bmiHeader.biWidth = 1920;
+        header.bmiHeader.biHeight = -1080;
+        let top_down = AM_MEDIA_TYPE {
+            formattype: FORMAT_VIDEO_INFO,
+            cbFormat: size_of::<VIDEOINFOHEADER>() as u32,
+            pbFormat: ptr::from_mut(&mut header).cast(),
+            ..video2
+        };
+        assert!(unsafe { Format::read(&top_down) }.is_none());
+    }
+
+    #[test]
+    fn frame_intervals_keep_only_reported_positive_values() {
+        assert_eq!(
+            normalized_intervals(vec![0, 333_333, 166_666, 333_333]),
+            [166_666, 333_333]
+        );
+        assert_eq!(normalized_intervals(Vec::new()), [0]);
+    }
 }

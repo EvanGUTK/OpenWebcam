@@ -21,13 +21,15 @@ void Write(BYTE* memory, std::size_t offset, const Value& value) {
     std::memcpy(memory + offset, &value, sizeof(value));
 }
 
-void Publish(BYTE* memory, ULONGLONG at, std::int32_t stride = 8) {
+void Publish(BYTE* memory, ULONGLONG at, std::uint64_t sequence = 0,
+             const std::array<BYTE, 4>& firstPixel = Red, std::int32_t stride = 8) {
     Write(memory, 0, std::uint32_t{0});
     Write(memory, 4, std::int32_t{2});
     Write(memory, 8, std::int32_t{2});
     Write(memory, 12, stride);
     Write(memory, 16, at);
-    Write(memory, PixelOffset, Red);
+    Write(memory, 24, sequence);
+    Write(memory, PixelOffset, firstPixel);
     Write(memory, PixelOffset + 4, Green);
     Write(memory, PixelOffset + 8, Blue);
     Write(memory, PixelOffset + 12, White);
@@ -68,7 +70,8 @@ int main() {
     reader.Render(frame.data(), 4, 2, 4);
     bool passed = Require(IsBlack(frame), "An idle camera must render black.");
 
-    Publish(view, GetTickCount64());
+    const ULONGLONG timestamp = GetTickCount64();
+    Publish(view, timestamp, 1);
     reader.Refresh();
     reader.Render(frame.data(), 4, 2, 4);
     std::array<BYTE, 32> expected{};
@@ -78,7 +81,27 @@ int main() {
     Write(expected.data(), 24, Green);
     passed &= Require(frame == expected, "Expected centered, bottom-up RGB32 pixels.");
 
-    Publish(view, GetTickCount64(), 4);
+    Publish(view, timestamp, 2, Blue);
+    reader.Refresh();
+    reader.Render(frame.data(), 4, 2, 4);
+    Write(expected.data(), 20, Blue);
+    passed &= Require(frame == expected, "A new sequence in the same clock tick must replace the previous frame.");
+
+    Publish(view, timestamp, 1, Green);
+    reader.Refresh();
+    reader.Render(frame.data(), 4, 2, 4);
+    Write(expected.data(), 20, Green);
+    passed &= Require(frame == expected, "A restarted publisher may use a lower sequence.");
+
+    Publish(view, timestamp - 100);
+    reader.Refresh();
+    Publish(view, timestamp, 0, Blue);
+    reader.Refresh();
+    reader.Render(frame.data(), 4, 2, 4);
+    Write(expected.data(), 20, Blue);
+    passed &= Require(frame == expected, "A legacy publisher without a sequence still updates by timestamp.");
+
+    Publish(view, GetTickCount64(), 0, Red, 4);
     reader.Refresh();
     reader.Render(frame.data(), 4, 2, 4);
     passed &= Require(IsBlack(frame), "An invalid source stride must render black.");

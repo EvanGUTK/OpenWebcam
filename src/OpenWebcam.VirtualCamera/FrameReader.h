@@ -32,6 +32,7 @@ private:
     const BYTE* mappedBytes_ = nullptr;
     ULONGLONG retryAfter_ = 0;
     ULONGLONG updatedAt_ = 0;
+    std::uint64_t sequence_ = 0;
     std::vector<BYTE> frame_;
     int width_ = 0;
     int height_ = 0;

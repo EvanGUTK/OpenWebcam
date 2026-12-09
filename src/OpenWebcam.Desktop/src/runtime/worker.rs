@@ -1,7 +1,7 @@
 use crate::capture::{self, CaptureSession, Control, ControlProperty, Device, Mode};
 use crate::frame::{Frame, OutputFormat};
 use crate::processing::{Adjustments, Appearance, Processor};
-use crate::virtual_camera::{self, Publisher};
+use crate::virtual_camera::{self, PublishOutcome, Publisher};
 use eframe::egui::{self, Color32, ColorImage};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -35,7 +35,7 @@ pub enum Command {
         value: i32,
         automatic: bool,
     },
-    ChooseStillImage(PathBuf),
+    StillImageLoaded(Result<(Frame, String), String>),
 }
 
 pub enum Event {
@@ -51,7 +51,7 @@ pub enum Event {
     Registration(bool),
     Output(bool),
     Controls(Vec<Control>),
-    StillImage(String),
+    StillImage(Result<String, String>),
     Fps(f64),
     Error(String),
 }
@@ -85,6 +85,24 @@ impl Worker {
     pub fn take_preview(&self) -> Option<ColorImage> {
         self.preview.lock().ok()?.take()
     }
+
+    pub fn load_image(&self, path: PathBuf) -> std::io::Result<()> {
+        let commands = self.commands.clone();
+        thread::Builder::new()
+            .name("OpenWebcam still image loader".into())
+            .spawn(move || {
+                let result = load_still(&path).map(|frame| {
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
+                    (frame, name)
+                });
+                let _ = commands.send(Command::StillImageLoaded(result));
+            })?;
+        Ok(())
+    }
 }
 
 struct Pipeline {
@@ -94,12 +112,14 @@ struct Pipeline {
     live: bool,
     draw_preview: bool,
     settings: OutputSettings,
+    render_appearance: Appearance,
     capture: Option<CaptureSession>,
     still: Option<Frame>,
     publisher: Option<Publisher>,
     processor: Processor,
     rendered: Frame,
     dirty: bool,
+    publish_pending: bool,
     frame_sequence: Option<u64>,
     last_frame: Instant,
     last_publish: Instant,
@@ -118,12 +138,14 @@ impl Pipeline {
             live: false,
             draw_preview: true,
             settings: OutputSettings::default(),
+            render_appearance: Appearance::default(),
             capture: None,
             still: None,
             publisher: None,
             processor: Processor::default(),
             rendered: Frame::default(),
             dirty: true,
+            publish_pending: false,
             frame_sequence: None,
             last_frame: now,
             last_publish: now,
@@ -181,6 +203,9 @@ impl Pipeline {
             Command::SetOutput(enabled) => self.set_output(enabled),
             Command::Settings(settings) => {
                 self.settings = settings;
+                if settings.appearance != Appearance::StillImage || self.still.is_some() {
+                    self.render_appearance = settings.appearance;
+                }
                 self.dirty = true;
             }
             Command::SetControl {
@@ -188,18 +213,16 @@ impl Pipeline {
                 value,
                 automatic,
             } => self.set_control(property, value, automatic),
-            Command::ChooseStillImage(path) => match load_still(&path) {
-                Ok(still) => {
+            Command::StillImageLoaded(result) => match result {
+                Ok((still, name)) => {
                     self.still = Some(still);
-                    self.dirty = true;
-                    let name = path
-                        .file_name()
-                        .unwrap_or(path.as_os_str())
-                        .to_string_lossy()
-                        .into_owned();
-                    self.emit(Event::StillImage(name));
+                    if self.settings.appearance == Appearance::StillImage {
+                        self.render_appearance = Appearance::StillImage;
+                        self.dirty = true;
+                    }
+                    self.emit(Event::StillImage(Ok(name)));
                 }
-                Err(error) => self.emit(Event::Error(error)),
+                Err(error) => self.emit(Event::StillImage(Err(error))),
             },
         }
     }
@@ -323,8 +346,7 @@ impl Pipeline {
             self.last_frame = now;
             changed = true;
         }
-        let using_still =
-            self.settings.appearance == Appearance::StillImage && self.still.is_some();
+        let using_still = self.render_appearance == Appearance::StillImage;
         if self.capture.is_some()
             && !using_still
             && now.duration_since(self.last_frame) > CAMERA_STALE
@@ -346,22 +368,18 @@ impl Pipeline {
             } else {
                 camera_frame.as_ref().map(|latest| latest.frame.as_ref())
             };
-            let appearance = if self.settings.appearance == Appearance::StillImage && !using_still {
-                Appearance::Camera
-            } else {
-                self.settings.appearance
-            };
             let format = self.settings.format;
             let millis = now.duration_since(self.started).as_millis() as u64;
             self.processor.process_into(
                 source,
                 &self.settings.adjustments,
-                appearance,
+                self.render_appearance,
                 (format.width, format.height),
                 millis,
                 &mut self.rendered,
             );
             self.dirty = false;
+            self.publish_pending = true;
             if self.draw_preview && self.rendered.is_valid() {
                 if let Ok(mut preview) = self.preview.lock() {
                     *preview = Some(preview_image(&self.rendered));
@@ -372,10 +390,14 @@ impl Pipeline {
 
         if let Some(publisher) = &self.publisher
             && self.rendered.is_valid()
-            && (needs_render || now.duration_since(self.last_publish) >= PUBLISH_HEARTBEAT)
+            && (self.publish_pending || now.duration_since(self.last_publish) >= PUBLISH_HEARTBEAT)
         {
             match publisher.publish(&self.rendered) {
-                Ok(()) => self.last_publish = now,
+                Ok(PublishOutcome::Published) => {
+                    self.last_publish = now;
+                    self.publish_pending = false;
+                }
+                Ok(PublishOutcome::Busy) => self.publish_pending = true,
                 Err(error) => {
                     self.publisher.take();
                     self.emit(Event::Output(false));
@@ -479,7 +501,13 @@ pub fn run_probe(effect: &str, duration: Duration) -> Result<(), String> {
         1000,
         &mut frame,
     );
-    publisher.publish(&frame)?;
+    let first_frame_deadline = Instant::now() + Duration::from_millis(300);
+    while publisher.publish(&frame)? == PublishOutcome::Busy {
+        if Instant::now() >= first_frame_deadline {
+            return Err("The virtual camera did not accept the first test frame.".into());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
     println!(
         "Publishing {effect} at 640 × 480. PID {}.",
         std::process::id()
@@ -490,4 +518,67 @@ pub fn run_probe(effect: &str, duration: Duration) -> Result<(), String> {
         publisher.publish(&frame)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pipeline() -> Pipeline {
+        let (events, _receiver) = mpsc::channel();
+        let mut pipeline =
+            Pipeline::new(egui::Context::default(), events, LatestPreview::default());
+        pipeline.draw_preview = false;
+        pipeline
+    }
+
+    fn image_settings(appearance: Appearance) -> OutputSettings {
+        OutputSettings {
+            appearance,
+            format: OutputFormat {
+                width: 2,
+                height: 2,
+                fps: 30,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn loaded_image() -> Command {
+        Command::StillImageLoaded(Ok((
+            Frame {
+                width: 2,
+                height: 2,
+                bgra: [5, 8, 125, 255].repeat(4),
+            },
+            "still.png".into(),
+        )))
+    }
+
+    #[test]
+    fn completed_still_replaces_the_previous_appearance_without_an_editor_repaint() {
+        let mut pipeline = pipeline();
+        pipeline.handle(Command::Settings(image_settings(Appearance::Monochrome)));
+        pipeline.handle(Command::Settings(image_settings(Appearance::StillImage)));
+        assert_eq!(pipeline.render_appearance, Appearance::Monochrome);
+        pipeline.handle(loaded_image());
+        pipeline.render(Instant::now());
+        assert_eq!(pipeline.render_appearance, Appearance::StillImage);
+        assert_eq!(pipeline.rendered.bgra, [5, 8, 125, 255].repeat(4));
+    }
+
+    #[test]
+    fn failed_or_late_still_load_preserves_the_active_appearance() {
+        let mut pipeline = pipeline();
+        pipeline.handle(Command::Settings(image_settings(Appearance::Silhouette)));
+        pipeline.handle(Command::Settings(image_settings(Appearance::StillImage)));
+        pipeline.handle(Command::StillImageLoaded(Err(
+            "The test image is unreadable.".into(),
+        )));
+        assert_eq!(pipeline.render_appearance, Appearance::Silhouette);
+        pipeline.handle(Command::Settings(image_settings(Appearance::Camera)));
+        pipeline.handle(loaded_image());
+        assert_eq!(pipeline.render_appearance, Appearance::Camera);
+        assert!(pipeline.still.is_some());
+    }
 }

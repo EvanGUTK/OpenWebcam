@@ -19,6 +19,7 @@ pub struct UiModel {
     pub adjustments: Adjustments,
     pub appearance: Appearance,
     pub still_name: Option<String>,
+    pub image_loading: bool,
     pub output: OutputFormat,
     pub capture_active: bool,
     pub output_active: bool,
@@ -153,8 +154,12 @@ impl DesktopApp {
             }
             Action::ChooseStillImage => match pick_image() {
                 Ok(Some(path)) => {
-                    self.model.busy = true;
-                    self.send(Command::ChooseStillImage(path));
+                    self.model.image_loading = self.worker.load_image(path).is_ok();
+                    if !self.model.image_loading {
+                        self.model.error = Some(
+                            "The image loader closed. Restart OpenWebcam to try again.".into(),
+                        );
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => self.model.error = Some(error),
@@ -245,10 +250,12 @@ impl DesktopApp {
             }
             Event::Registration(installed) => self.model.virtual_installed = installed,
             Event::Controls(controls) => self.model.controls = controls,
-            Event::StillImage(name) => {
-                self.model.appearance = Appearance::StillImage;
-                self.model.still_name = Some(name);
-                self.model.busy = false;
+            Event::StillImage(result) => {
+                self.model.image_loading = false;
+                match result {
+                    Ok(name) => self.model.still_name = Some(name),
+                    Err(error) => self.model.error = Some(error),
+                }
             }
             Event::Fps(rate) => self.model.measured_fps = Some(rate),
             Event::Error(error) => {
@@ -370,11 +377,13 @@ fn pick_image() -> Result<Option<PathBuf>, String> {
         CommDlgExtendedError, GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
         OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
     use windows::core::{PWSTR, w};
 
     let mut file_name = vec![0_u16; 32_768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: unsafe { GetActiveWindow() },
         lpstrFilter: w!("Image files (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0\0"),
         lpstrFile: PWSTR(file_name.as_mut_ptr()),
         nMaxFile: file_name.len() as u32,

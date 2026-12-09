@@ -82,6 +82,12 @@ pub struct Publisher {
     _writer: OwnedHandle,
 }
 
+#[derive(PartialEq, Eq)]
+pub enum PublishOutcome {
+    Published,
+    Busy,
+}
+
 impl Publisher {
     pub fn open() -> Result<Self, String> {
         if !installed() {
@@ -132,14 +138,14 @@ impl Publisher {
         })
     }
 
-    pub fn publish(&self, frame: &Frame) -> Result<(), String> {
+    pub fn publish(&self, frame: &Frame) -> Result<PublishOutcome, String> {
         if !frame.is_valid() || frame.width > MAX_WIDTH || frame.height > MAX_HEIGHT {
             return Err(
                 "The rendered frame is outside the virtual camera's supported dimensions.".into(),
             );
         }
         let Some(_lock) = self.acquire(12)? else {
-            return Ok(());
+            return Ok(PublishOutcome::Busy);
         };
 
         // FrameReader.cpp reads these offsets while holding the same named mutex.
@@ -150,6 +156,8 @@ impl Publisher {
             bytes.add(8).cast::<u32>().write(frame.height);
             bytes.add(12).cast::<u32>().write(frame.width * 4);
             bytes.add(16).cast::<u64>().write(GetTickCount64());
+            let sequence = bytes.add(24).cast::<u64>();
+            sequence.write(sequence.read().wrapping_add(1).max(1));
             ptr::copy_nonoverlapping(
                 frame.bgra.as_ptr(),
                 bytes.add(HEADER_BYTES),
@@ -157,7 +165,7 @@ impl Publisher {
             );
             bytes.cast::<u32>().write(FRAME_MAGIC);
         }
-        Ok(())
+        Ok(PublishOutcome::Published)
     }
 
     pub fn clear(&self) {

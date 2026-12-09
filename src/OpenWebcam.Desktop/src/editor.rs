@@ -2,9 +2,10 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, ComboBox, FontId, Frame, Layout, RichText, Sense, Stroke,
     TextureHandle, Ui, Vec2, pos2, vec2,
 };
+use std::borrow::Cow;
 
 use crate::{
-    capture::Mode,
+    capture::{Device, Mode},
     processing::{Adjustments, Appearance},
     runtime::{Action, UiModel},
 };
@@ -227,8 +228,10 @@ fn show_source_picker(ui: &mut Ui, model: &UiModel, actions: &mut Vec<Action>) {
     let mut source = model.source;
     let mut mode = model.mode;
     let selected_source = source
-        .and_then(|index| model.devices.get(index))
-        .map_or("Test pattern", |device| device.name.as_str());
+        .filter(|&index| index < model.devices.len())
+        .map_or(Cow::Borrowed("Test pattern"), |index| {
+            device_label(&model.devices, index)
+        });
     let selected_mode = if source.is_none() {
         String::from("Generated")
     } else {
@@ -243,12 +246,13 @@ fn show_source_picker(ui: &mut Ui, model: &UiModel, actions: &mut Vec<Action>) {
                 let label = field_label(ui, "Source");
                 let chooser = ComboBox::from_id_salt("source")
                     .width(field_width)
-                    .selected_text(selected_source)
+                    .selected_text(selected_source.as_ref())
                     .wrap_mode(egui::TextWrapMode::Truncate)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut source, None, "Test pattern");
-                        for (index, device) in model.devices.iter().enumerate() {
-                            ui.selectable_value(&mut source, Some(index), &device.name);
+                        for index in 0..model.devices.len() {
+                            let label = device_label(&model.devices, index);
+                            ui.selectable_value(&mut source, Some(index), label.as_ref());
                         }
                     });
                 chooser.response.labelled_by(label.id);
@@ -293,11 +297,32 @@ fn show_source_picker(ui: &mut Ui, model: &UiModel, actions: &mut Vec<Action>) {
     }
 }
 
+fn device_label(devices: &[Device], index: usize) -> Cow<'_, str> {
+    let device = &devices[index];
+    let peers = devices
+        .iter()
+        .enumerate()
+        .filter(|(_, other)| other.name == device.name);
+    if peers.clone().nth(1).is_none() {
+        return Cow::Borrowed(&device.name);
+    }
+
+    let ordinal = peers
+        .filter(|(other_index, other)| {
+            (other.id.as_str(), *other_index) < (device.id.as_str(), index)
+        })
+        .count()
+        + 1;
+    Cow::Owned(format!("{} ({ordinal})", device.name))
+}
+
 fn format_mode(mode: &Mode) -> String {
-    format!(
-        "{}×{} · {:.2} FPS · {}",
-        mode.width, mode.height, mode.fps, mode.format
-    )
+    let rate = if mode.fps > 0.0 {
+        format!("{:.2} FPS", mode.fps)
+    } else {
+        "Default rate".to_owned()
+    };
+    format!("{}×{} · {rate} · {}", mode.width, mode.height, mode.format)
 }
 
 fn show_output(ui: &mut Ui, model: &mut UiModel, actions: &mut Vec<Action>) {
@@ -402,7 +427,10 @@ fn show_inspector(ui: &mut Ui, model: &mut UiModel, actions: &mut Vec<Action>) {
                 ui.add(egui::Label::new(RichText::new(name).color(MUTED)).truncate());
             }
             if ui
-                .add_enabled(!model.busy, Button::new("Choose image…"))
+                .add_enabled(
+                    !model.busy && !model.image_loading,
+                    Button::new("Choose image…"),
+                )
                 .clicked()
             {
                 actions.push(Action::ChooseStillImage);
@@ -490,27 +518,38 @@ fn show_hardware(ui: &mut Ui, model: &mut UiModel, actions: &mut Vec<Action>) {
         }
 
         ui.add_enabled_ui(!model.busy, |ui| {
-            for (index, control) in model.controls.iter_mut().enumerate() {
-                ui.push_id(index, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(control.name);
-                        if control.supports_auto {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.checkbox(&mut control.automatic, "Auto").clicked() {
-                                    actions.push(Action::SetControl {
-                                        property: control.property,
-                                        value: control.value,
-                                        automatic: control.automatic,
-                                    });
-                                }
-                            });
-                        }
-                    });
+            for control in &mut model.controls {
+                ui.push_id(control.property, |ui| {
+                    let label = ui
+                        .horizontal(|ui| {
+                            let label = ui.label(control.name);
+                            if control.supports_auto {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if !control.supports_manual {
+                                        ui.label(RichText::new("Automatic").color(MUTED));
+                                    } else if ui
+                                        .checkbox(&mut control.automatic, "Auto")
+                                        .accessible_name(format!("Automatic {}", control.name))
+                                        .clicked()
+                                    {
+                                        actions.push(Action::SetControl {
+                                            property: control.property,
+                                            value: control.value,
+                                            automatic: control.automatic,
+                                        });
+                                    }
+                                });
+                            }
+                            label
+                        })
+                        .inner;
                     if control.supports_manual {
                         let slider =
                             egui::Slider::new(&mut control.value, control.min..=control.max)
                                 .step_by(f64::from(control.step).max(1.0));
-                        let response = ui.add_enabled(!control.automatic, slider);
+                        let response = ui
+                            .add_enabled(!control.automatic, slider)
+                            .labelled_by(label.id);
                         if response.drag_stopped() || (response.changed() && !response.dragged()) {
                             actions.push(Action::SetControl {
                                 property: control.property,

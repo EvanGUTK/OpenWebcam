@@ -27,7 +27,7 @@ Install the Rust `x86_64-pc-windows-msvc` toolchain, CMake, and Visual Studio Bu
 ```powershell
 cmake -S src/OpenWebcam.VirtualCamera -B build/virtual-camera -A x64
 cmake --build build/virtual-camera --config Release --parallel
-& .\src\OpenWebcam.VirtualCamera\Register-VirtualCamera.ps1 -DllPath .\build\virtual-camera\Release\OpenWebcamVirtualCamera.dll
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\src\OpenWebcam.VirtualCamera\Register-VirtualCamera.ps1 -DllPath .\build\virtual-camera\Release\OpenWebcamVirtualCamera.dll
 cargo run --locked --release --manifest-path src/OpenWebcam.Desktop/Cargo.toml --bin openwebcam
 ```
 
@@ -37,7 +37,7 @@ Verify the Rust editor, native filter, and adjustment pixels captured from the i
 cargo test --locked --manifest-path src/OpenWebcam.Desktop/Cargo.toml
 cargo clippy --locked --manifest-path src/OpenWebcam.Desktop/Cargo.toml --all-targets -- -D warnings
 ctest --test-dir build/virtual-camera -C Release --output-on-failure
-& .\tests\Smoke-VirtualCamera.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Smoke-VirtualCamera.ps1
 ```
 
-The last check uses FFmpeg and the registered virtual camera. Stop any active OpenWebcam output first. To build the distributable ZIP and print its SHA-256 checksum, run `tools\Build-Release.ps1`. See [virtual camera internals](src/OpenWebcam.VirtualCamera/README.md) and [third-party notices](THIRD-PARTY-NOTICES.md) for component details.
+The last check uses FFmpeg and the registered virtual camera. Stop any active OpenWebcam output first. The `-ExecutionPolicy` flag applies to the PowerShell process running the trusted project script. To build the Windows ZIP and print its SHA-256 checksum, run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\Build-Release.ps1`. See [virtual camera internals](src/OpenWebcam.VirtualCamera/README.md) and [third-party notices](THIRD-PARTY-NOTICES.md) for component details.

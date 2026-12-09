@@ -5,9 +5,11 @@ $root = Split-Path -Parent $PSScriptRoot
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 if (-not $ProbePath) {
     $manifest = Join-Path $root 'src/OpenWebcam.Desktop/Cargo.toml'
-    cargo build --locked --release --manifest-path $manifest --bin output-probe
+    $buildEvents = @(cargo build --locked --release --manifest-path $manifest --bin output-probe --message-format=json-render-diagnostics | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0) { throw 'The virtual camera test producer did not build.' }
-    $ProbePath = Join-Path $root 'src/OpenWebcam.Desktop/target/release/output-probe.exe'
+    $ProbePath = $buildEvents | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'output-probe' -and $_.executable } |
+        Select-Object -Last 1 -ExpandProperty executable
+    if (-not $ProbePath) { throw 'Cargo did not report an output-probe executable.' }
 }
 $probe = (Resolve-Path -LiteralPath $ProbePath).Path
 
